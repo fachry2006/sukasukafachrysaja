@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Deteksi Gestur Tangan & Efek Kamera</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Google Fonts -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
+    <!-- MediaPipe Hands & Camera Utils -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100vw;
+            height: 100vh;
+            height: 100dvh; /* Optimal untuk layar HP Android agar tidak terpotong address bar */
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background-color: #000000;
+            color: white;
+            overflow: hidden;
+            touch-action: none;
+        }
+        /* Mirroring video & canvas so it feels like a mirror */
+        .mirror {
+            transform: scaleX(-1);
+        }
+        /* Disco Animation (GPU Accelerated, anti-lag & warna-warni cerah) */
+        @keyframes discoFlash {
+            0%   { background-color: rgba(255, 0, 128, 0.50); }
+            20%  { background-color: rgba(0, 255, 255, 0.50); }
+            40%  { background-color: rgba(255, 230, 0, 0.50); }
+            60%  { background-color: rgba(140, 0, 255, 0.50); }
+            80%  { background-color: rgba(0, 255, 100, 0.50); }
+            100% { background-color: rgba(255, 60, 0, 0.50); }
+        }
+        .disco-active {
+            animation: discoFlash 0.6s linear infinite;
+            will-change: background-color;
+            mix-blend-mode: screen;
+        }
+    </style>
+</head>
+<body class="relative w-screen h-screen bg-black overflow-hidden">
+
+    <!-- Area Full Kamera & Efek -->
+    <div class="relative w-full h-full bg-black overflow-hidden">
+        <!-- Video tersembunyi (digambar ke canvas) -->
+        <video id="input_video" class="hidden" playsinline></video>
+        
+        <!-- Canvas Utama (Video + Garis Tangan) -->
+        <canvas id="output_canvas" class="w-full h-full object-cover mirror"></canvas>
+        
+        <!-- Canvas Khusus Partikel (Tidak di-mirror agar teks/emoji normal) -->
+        <canvas id="fx_canvas" class="absolute inset-0 w-full h-full pointer-events-none"></canvas>
+
+        <!-- Overlay Disko -->
+        <div id="disco_overlay" class="absolute inset-0 pointer-events-none hidden"></div>
+
+        <!-- Status Badge di pojok kiri atas -->
+        <div id="status_label" class="absolute top-4 left-4 bg-black/50 backdrop-blur-md px-4 py-1.5 rounded-full text-sm font-semibold border border-white/15 z-10">
+            Menunggu Kamera...
+        </div>
+
+        <!-- Toggle Garis Tangan di pojok kanan atas -->
+        <label class="absolute top-4 right-4 flex items-center gap-2 cursor-pointer bg-black/50 backdrop-blur-md px-4 py-1.5 rounded-full text-xs sm:text-sm border border-white/15 z-10">
+            <input type="checkbox" id="toggle_skeleton" checked class="accent-pink-500 w-4 h-4">
+            <span>Garis Tangan</span>
+        </label>
+
+        <!-- Layar Loading / Tombol Mulai -->
+        <div id="start_overlay" class="absolute inset-0 bg-slate-950/90 flex flex-col items-center justify-center p-6 text-center z-20">
+            <div class="text-6xl mb-4" style="font-family: 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', sans-serif;">📷</div>
+            <h2 class="text-2xl font-bold mb-2">Izinkan Akses Kamera</h2>
+            <p class="text-slate-400 text-sm mb-6 max-w-md">
+                Aplikasi ini memproses video langsung di perangkat Anda menggunakan AI MediaPipe. Tidak ada video yang dikirim ke server.
+            </p>
+            <button id="start_btn" class="bg-gradient-to-r from-indigo-500 to-pink-500 hover:from-indigo-600 hover:to-pink-600 text-white font-bold py-3 px-8 rounded-full shadow-lg transform transition active:scale-95">
+                Aktifkan Kamera
+            </button>
+            <p id="error_msg" class="text-red-400 text-xs mt-4 hidden"></p>
+        </div>
+    </div>
+
+    <script>
+        const videoElement = document.getElementById('input_video');
+        const canvasElement = document.getElementById('output_canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const fxCanvas = document.getElementById('fx_canvas');
+        const fxCtx = fxCanvas.getContext('2d');
+        const discoOverlay = document.getElementById('disco_overlay');
+        const statusLabel = document.getElementById('status_label');
+        const startOverlay = document.getElementById('start_overlay');
+        const startBtn = document.getElementById('start_btn');
+        const errorMsg = document.getElementById('error_msg');
+        const toggleSkeleton = document.getElementById('toggle_skeleton');
+
+        let currentGesture = 'NONE'; // 'NONE', 'THUMBS_UP', 'THUMBS_DOWN', 'LOVE'
+        let raindrops = [];
+        let hearts = [];
+
+        // Variabel stabilisasi (anti-flicker / anti deteksi kilat)
+        let pendingGesture = 'NONE';
+        let pendingCount = 0;
+        const ACTIVATE_FRAMES = 5; // Harus ditahan ~0.15 detik agar aktif
+        const RESET_FRAMES = 3;    // Cepat hilang saat gestur dilepas
+        let isProcessing = false;  // Anti-lag: cegah frame menumpuk di Android
+
+        // Deteksi perangkat mobile/Android
+        const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+
+        // Menyesuaikan ukuran canvas agar full screen di HP & laptop
+        function resizeCanvases() {
+            canvasElement.width = window.innerWidth;
+            canvasElement.height = window.innerHeight;
+            fxCanvas.width = window.innerWidth;
+            fxCanvas.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resizeCanvases);
+        resizeCanvases();
+
+        // Fungsi pembantu menghitung jarak antara 2 titik landmark
+        function getDistance(p1, p2) {
+            return Math.hypot(p1.x - p2.x, p1.y - p2.y);
+        }
+
+        // Logika Deteksi Gestur dari MediaPipe Hands Landmarks
+        // Diperbarui: HANYA aktif jika 2 tangan terdeteksi sekaligus
+        function detectGesture(multiHandLandmarks) {
+            if (!multiHandLandmarks || multiHandLandmarks.length < 2) {
+                return 'NONE';
+            }
+
+            const h1 = multiHandLandmarks[0];
+            const h2 = multiHandLandmarks[1];
+
+            // 1. Cek LOVE dengan DUA TANGAN (ujung jempol & ujung telunjuk saling mendekat)
+            const indexDist = getDistance(h1[8], h2[8]);
+            const thumbDist = getDistance(h1[4], h2[4]);
+            if (indexDist < 0.16 && thumbDist < 0.16) {
+                return 'LOVE';
+            }
+
+            // Helper untuk mengecek gestur jempol pada 1 tangan
+            function getThumbDirection(lm) {
+                const isMiddleCurled = lm[12].y > lm[10].y;
+                const isRingCurled = lm[16].y > lm[14].y;
+                const isPinkyCurled = lm[20].y > lm[18].y;
+                const wrist = lm[0];
+                const otherFingersFolded =
+                    getDistance(lm[12], wrist) < getDistance(lm[10], wrist) * 1.1 &&
+                    getDistance(lm[16], wrist) < getDistance(lm[14], wrist) * 1.1 &&
+                    getDistance(lm[20], wrist) < getDistance(lm[18], wrist) * 1.1;
+
+                if (otherFingersFolded || (isMiddleCurled && isRingCurled && isPinkyCurled)) {
+                    if (lm[4].y < lm[3].y && lm[3].y < lm[2].y && lm[4].y < lm[5].y - 0.04) {
+                        return 'UP';
+                    }
+                    if (lm[4].y > lm[3].y && lm[3].y > lm[2].y && lm[4].y > lm[5].y + 0.04) {
+                        return 'DOWN';
+                    }
+                }
+                return 'NONE';
+            }
+
+            // 2. Cek THUMBS UP (👍) & THUMBS DOWN (👎) dengan DUA TANGAN
+            const t1 = getThumbDirection(h1);
+            const t2 = getThumbDirection(h2);
+
+            if (t1 === 'UP' && t2 === 'UP') {
+                return 'THUMBS_UP';
+            }
+            if (t1 === 'DOWN' && t2 === 'DOWN') {
+                return 'THUMBS_DOWN';
+            }
+
+            return 'NONE';
+        }
+
+        // Update Status Label & Disco Overlay
+        function updateUI(gesture) {
+            discoOverlay.classList.add('hidden');
+            discoOverlay.classList.remove('disco-active');
+
+            if (gesture === 'THUMBS_DOWN') {
+                statusLabel.innerHTML = '🌧️ Hujan';
+            } else if (gesture === 'LOVE') {
+                statusLabel.innerHTML = '💖 LOVVEE';
+            } else if (gesture === 'THUMBS_UP') {
+                statusLabel.innerHTML = '🪩 Disko';
+                discoOverlay.classList.remove('hidden');
+                discoOverlay.classList.add('disco-active');
+            } else {
+                statusLabel.innerHTML = '✋ Siap';
+            }
+        }
+
+        // Fungsi helper spawn emoji Love premium (iPhone Style)
+        function spawnHearts(count = 2) {
+            const emojis = ['❤️', '💖', '💕', '💗', '💓', '💞', '🥰'];
+            for (let i = 0; i < count; i++) {
+                hearts.push({
+                    x: Math.random() * fxCanvas.width,
+                    // Muncul langsung di area tengah-bawah layar agar tidak lama menunggu naik
+                    y: fxCanvas.height * (0.45 + Math.random() * 0.45),
+                    size: Math.random() * 34 + 30,
+                    speed: Math.random() * 7 + 8, // Naik lebih cepat
+                    wobble: Math.random() * Math.PI * 2,
+                    emoji: emojis[Math.floor(Math.random() * emojis.length)]
+                });
+            }
+        }
+
+        // Loop Animasi Partikel (Hujan & Love)
+        function animateEffects() {
+            fxCtx.clearRect(0, 0, fxCanvas.width, fxCanvas.height);
+            // Spawn & Gambar HUJAN (jumlah disesuaikan untuk anti-lag di Android)
+            if (currentGesture === 'THUMBS_DOWN') {
+                const rainSpawnCount = isMobile ? 5 : 10;
+                for (let i = 0; i < rainSpawnCount; i++) {
+                    raindrops.push({
+                        x: Math.random() * fxCanvas.width,
+                        y: -20,
+                        len: Math.random() * 24 + 16,
+                        speed: Math.random() * 12 + 14
+                    });
+                }
+                fxCtx.fillStyle = 'rgba(15, 23, 42, 0.35)';
+                fxCtx.fillRect(0, 0, fxCanvas.width, fxCanvas.height);
+            }
+
+            fxCtx.strokeStyle = 'rgba(147, 197, 253, 0.8)';
+            fxCtx.lineWidth = 2;
+            fxCtx.beginPath();
+            for (let i = raindrops.length - 1; i >= 0; i--) {
+                const r = raindrops[i];
+                fxCtx.moveTo(r.x, r.y);
+                fxCtx.lineTo(r.x - 3, r.y + r.len);
+                r.y += r.speed;
+                r.x -= 1.5;
+                if (r.y > fxCanvas.height) {
+                    raindrops.splice(i, 1);
+                }
+            }
+            fxCtx.stroke();
+
+            // Spawn & Gambar LOVE (Respon Cepat)
+            if (currentGesture === 'LOVE') {
+                spawnHearts(1);
+            }
+
+            fxCtx.textAlign = 'center';
+            for (let i = hearts.length - 1; i >= 0; i--) {
+                const h = hearts[i];
+                h.y -= h.speed;
+                h.wobble += 0.06;
+                const drawX = h.x + Math.sin(h.wobble) * 20;
+                fxCtx.font = `${h.size}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", Arial, sans-serif`;
+                fxCtx.fillText(h.emoji, drawX, h.y);
+                if (h.y < -60) {
+                    hearts.splice(i, 1);
+                }
+            }
+
+            requestAnimationFrame(animateEffects);
+        }
+        animateEffects();
+
+        // Callback setiap frame dari MediaPipe Hands
+        function onResults(results) {
+            const cw = canvasElement.width;
+            const ch = canvasElement.height;
+            const vw = results.image.width || videoElement.videoWidth || cw;
+            const vh = results.image.height || videoElement.videoHeight || ch;
+
+            // Hitung proporsi CONTAIN agar kamera TIDAK TERLALU ZOOM & tidak gepeng
+            const imgRatio = vw / vh;
+            const canvasRatio = cw / ch;
+            let drawW, drawH, offsetX, offsetY;
+
+            if (canvasRatio > imgRatio) {
+                drawH = ch;
+                drawW = ch * imgRatio;
+                offsetX = (cw - drawW) / 2;
+                offsetY = 0;
+            } else {
+                drawW = cw;
+                drawH = cw / imgRatio;
+                offsetX = 0;
+                offsetY = (ch - drawH) / 2;
+            }
+
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, cw, ch);
+            canvasCtx.drawImage(results.image, offsetX, offsetY, drawW, drawH);
+
+            if (results.multiHandLandmarks && toggleSkeleton.checked) {
+                // Sesuaikan koordinat garis tangan dengan area crop/cover
+                canvasCtx.translate(offsetX, offsetY);
+                canvasCtx.scale(drawW / cw, drawH / ch);
+                for (const landmarks of results.multiHandLandmarks) {
+                    drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS, {
+                        color: '#22d3ee',
+                        lineWidth: 3
+                    });
+                    drawLandmarks(canvasCtx, landmarks, {
+                        color: '#f472b6',
+                        lineWidth: 1,
+                        radius: 4
+                    });
+                }
+            }
+            canvasCtx.restore();
+
+            const detected = detectGesture(results.multiHandLandmarks);
+
+            // Sistem stabilisasi agar tidak salah deteksi kilat (flickering)
+            if (detected === pendingGesture) {
+                pendingCount++;
+            } else {
+                pendingGesture = detected;
+                pendingCount = 1;
+            }
+
+            const requiredFrames = pendingGesture === 'NONE' ? RESET_FRAMES : ACTIVATE_FRAMES;
+
+            if (pendingCount >= requiredFrames && pendingGesture !== currentGesture) {
+                currentGesture = pendingGesture;
+                if (currentGesture === 'LOVE') {
+                    // Langsung semburkan hati saat gestur LOVE benar-benar stabil
+                    spawnHearts(12);
+                } else {
+                    // Segera bersihkan hati jika gestur sudah tidak LOVE
+                    hearts = [];
+                }
+                updateUI(currentGesture);
+            }
+        }
+
+        // Inisialisasi MediaPipe Hands (modelComplexity 0 = super cepat & responsif)
+        const hands = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+        });
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 0,
+            minDetectionConfidence: 0.45,
+            minTrackingConfidence: 0.45
+        });
+        hands.onResults(onResults);
+
+        // Tombol Mulai Kamera
+        startBtn.addEventListener('click', () => {
+            startBtn.textContent = 'Memuat Kamera...';
+            startBtn.disabled = true;
+            errorMsg.classList.add('hidden');
+
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                errorMsg.textContent = 'Browser ini tidak mendukung akses kamera atau halaman harus dibuka melalui HTTPS.';
+                errorMsg.classList.remove('hidden');
+                startBtn.textContent = 'Coba Lagi';
+                startBtn.disabled = false;
+                return;
+            }
+
+            const camera = new Camera(videoElement, {
+                onFrame: async () => {
+                    // Cegah frame menumpuk agar Android tetap lancar tanpa lag
+                    if (isProcessing) return;
+                    isProcessing = true;
+                    try {
+                        await hands.send({ image: videoElement });
+                    } finally {
+                        isProcessing = false;
+                    }
+                },
+                facingMode: 'user',
+                width: isMobile ? 640 : 1280,
+                height: isMobile ? 480 : 720
+            });
+
+            camera.start()
+                .then(() => {
+                    startOverlay.classList.add('hidden');
+                    statusLabel.innerHTML = '✋ Siap';
+                })
+                .catch((err) => {
+                    console.error(err);
+                    if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+                        errorMsg.innerHTML = 'Izin kamera ditolak (<b>NotAllowedError</b>).<br>Klik ikon gembok/kamera di address bar browser untuk mengizinkan.';
+                    } else if (err.name === 'NotFoundError') {
+                        errorMsg.textContent = 'Kamera tidak ditemukan di perangkat Anda.';
+                    } else {
+                        errorMsg.textContent = 'Gagal mengakses kamera. Pastikan tidak ada aplikasi lain yang sedang memakai kamera.';
+                    }
+                    errorMsg.classList.remove('hidden');
+                    startBtn.textContent = 'Coba Lagi';
+                    startBtn.disabled = false;
+                });
+        });
+    </script>
+</body>
+</html>
